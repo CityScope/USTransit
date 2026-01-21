@@ -4,11 +4,12 @@ from typing import Union, List, Optional, Dict, Any
 
 import pandas as pd
 import geopandas as gpd
+import shapely
 from shapely.ops import unary_union
 
 import pygris
 from pygris.utils import erase_water
-from pygris.data import get_census
+from pygris.data import get_census, get_lodes
 import us  # For state normalization
 
 import api_keys
@@ -17,6 +18,10 @@ CENSUS_LATEST_YEARS: Dict[str, int] = {
     "dec/dhc": 2020,  # Available for blocks
     "acs/acs5": 2023,  # Only block groups and higher
     "acs/acs1": 2024,  # Only places and higher
+    "lodes/LODES7/rac": 2021,  # LODES7 data available through 2021
+    "lodes/LODES7/wac": 2021,  # LODES7 data available through 2021
+    "lodes/LODES8/rac": 2023,  # LODES8 data available through 2023 (may be incomplete for recent years)
+    "lodes/LODES8/wac": 2023,  # LODES8 data available through 2023 (may be incomplete for recent years)
 }
 
 # Fetch census data
@@ -24,42 +29,35 @@ GEO_HIERARCHIES = {
     "block": ["state", "county", "tract", "block"],
     "blockgroup": ["state", "county", "tract", "block group"],
     "tract": ["state", "county", "tract"],
-    "place": ["state", "place"],
+    "place": ["state", "place", "county"],
+    "county": ["state", "county"],
     "state": ["state"],
 }
 
 census_api_key: str = api_keys.US_CENSUS
 
-
 CENSUS_FIELDS_CATEGORIES = {
     # ============================================================
-    # TOTAL POPULATION
+    # TOTAL POPULATION (RESIDENCE)
     # ============================================================
     "population": {
-        "source": "decennial_dhc",  # Decennial Census (full population count)
+        "source": "decennial_dhc",
         "years": 2020,
         "fields": {
-            # Total population
-            # Returns: number of people (integer)
-            "2020": ["P1_001N"],
+            "total": ["P1_001N"],
         },
         "fields_universe": {
-            # Raw count only
             "default": "DENSITY_ONLY",
         },
     },
     # ============================================================
-    # RACE / ETHNICITY
+    # RACE / ETHNICITY (RESIDENCE)
     # ============================================================
     "race": {
         "source": "decennial_dhc",
         "years": 2020,
         "fields": {
-            # White alone
-            # Returns: number of people
             "white": ["P3_002N"],
-            # Non-white population (all other race categories)
-            # Returns: number of people
             "nonWhite": [
                 "P3_003N",
                 "P3_004N",
@@ -68,23 +66,11 @@ CENSUS_FIELDS_CATEGORIES = {
                 "P3_007N",
                 "P3_008N",
             ],
-            # Black or African American alone
-            # Returns: number of people
             "black": ["P3_003N"],
-            # American Indian and Alaska Native alone
-            # Returns: number of people
             "native": ["P3_004N"],
-            # Asian alone
-            # Returns: number of people
             "asian": ["P3_005N"],
-            # Other races (NHPI, Other race, Two or more races)
-            # Returns: number of people
             "others": ["P3_006N", "P3_007N", "P3_008N"],
-            # Hispanic or Latino (any race)
-            # Returns: number of people
             "hispanic": ["P5_010N"],
-            # Hispanic OR non-white population
-            # Returns: number of people
             "hispanicOrNonWhite": [
                 "P5_004N",
                 "P5_005N",
@@ -96,37 +82,25 @@ CENSUS_FIELDS_CATEGORIES = {
             ],
         },
         "fields_universe": {
-            # Total population
-            # Used to compute race percentages
             "default": "P3_001N",
         },
     },
     # ============================================================
-    # INCOME / POVERTY
+    # INCOME / POVERTY (RESIDENCE)
     # ============================================================
     "income": {
-        "source": "acs5",  # ACS 5-year estimates (sample-based)
+        "source": "acs5",
         "years": 2023,
         "fields": {
-            # Median household income (inflation-adjusted dollars)
-            # Returns: dollar amount
             "median": ["B19013_001"],
-            # Below 50% of federal poverty level
-            # Returns: number of people
             "050PercentPoverty": ["C17002_002"],
-            # Below 100% of poverty level
-            # Returns: number of people
             "100PercentPoverty": ["C17002_002", "C17002_003"],
-            # Below 150% of poverty level
-            # Returns: number of people
             "150PercentPoverty": [
                 "C17002_002",
                 "C17002_003",
                 "C17002_004",
                 "C17002_005",
             ],
-            # Below 200% of poverty level
-            # Returns: number of people
             "200PercentPoverty": [
                 "C17002_002",
                 "C17002_003",
@@ -137,91 +111,93 @@ CENSUS_FIELDS_CATEGORIES = {
             ],
         },
         "fields_universe": {
-            # Population for whom poverty status is determined
             "default": "C17002_001",
-            # Median income is not a population count
             "median": "NO_DENSITY_OR_RATIO",
         },
     },
     # ============================================================
-    # COMMUTING / TRANSPORTATION
+    # WORKERS BY RESIDENCE (ACS — SURVEY)
     # ============================================================
-    "commute": {
+    "workers_residence_acs": {
         "source": "acs5",
         "years": 2023,
         "fields": {
-            # Total workers age 16+
-            # Returns: number of workers
-            "workersTotal": ["B08301_001"],
-            # Public transportation (all transit modes combined)
-            # Returns: number of workers
+            "total": ["B08301_001"],
             "transit": ["B08301_010"],
-            # Bus
-            # Returns: number of workers
             "bus": ["B08301_011"],
-            # Subway and light rail
-            # Returns: number of workers
             "rapidTransit": ["B08301_012", "B08301_014"],
-            # Commuter rail
-            # Returns: number of workers
             "commuterRail": ["B08301_013"],
-            # Car (drive alone or carpool)
-            # Returns: number of workers
             "car": ["B08301_002"],
-            # Walked to work
-            # Returns: number of workers
             "walk": ["B08301_019"],
-            # Biked to work
-            # Returns: number of workers
             "bike": ["B08301_018"],
-            # Walked or biked
-            # Returns: number of workers
             "walkBike": ["B08301_018", "B08301_019"],
-            # Other transportation modes
-            # Returns: number of workers
             "otherModes": ["B08301_016", "B08301_017", "B08301_020"],
-            # Mean travel time to work (minutes)
-            # Universe: workers 16+ who did not work from home
-            # Returns: numeric average (minutes)
             "meanCommuteTime": ["B08303_001"],
-            # Mean travel time to work by public transportation (minutes)
-            # Universe: workers 16+ who commute by transit
-            # Returns: numeric average (minutes)
             "meanTransitCommuteTime": ["B08136_001"],
         },
         "fields_universe": {
-            # Workers age 16+
-            # Used for commute mode percentages
             "default": "B08301_001",
-            # Mean commute time fields are not counts or ratios
             "meanCommuteTime": "NO_DENSITY_OR_RATIO",
             "meanTransitCommuteTime": "NO_DENSITY_OR_RATIO",
         },
     },
     # ============================================================
-    # VEHICLE AVAILABILITY
+    # WORKERS BY RESIDENCE (LODES RAC — ADMIN)
+    # ============================================================
+    "workers_residence_lodes": {
+        "source": "lodes8_rac",
+        "years": 2021,
+        "fields": {
+            "total": ["C000"],
+            "lowIncome": ["CE01"],
+            "midIncome": ["CE02"],
+            "highIncome": ["CE03"],
+            "young": ["CA01"],
+            "primeAge": ["CA02"],
+            "older": ["CA03"],
+        },
+        "fields_universe": {
+            "default": "C000",
+        },
+    },
+    # ============================================================
+    # JOBS BY WORKPLACE (LODES WAC)
+    # ============================================================
+    "jobs_workplace_lodes": {
+        "source": "lodes8_wac",
+        "years": 2021,
+        "fields": {
+            "total": ["C000"],
+            "lowIncome": ["CE01"],
+            "midIncome": ["CE02"],
+            "highIncome": ["CE03"],
+            "young": ["CA01"],
+            "primeAge": ["CA02"],
+            "older": ["CA03"],
+        },
+        "fields_universe": {
+            "default": "C000",
+        },
+    },
+    # ============================================================
+    # VEHICLE AVAILABILITY (RESIDENCE)
     # ============================================================
     "vehicles": {
         "source": "acs5",
         "years": 2023,
         "fields": {
-            # Total occupied housing units
-            # Returns: number of households
             "householdTotal": ["B25044_001"],
-            # Households with zero vehicles
-            # Returns: number of households
             "0inHousehold": ["B25044_003", "B25044_010"],
-            # Households with zero or one vehicle
-            # Returns: number of households
-            "0or1inHousehold": ["B25044_003", "B25044_004", "B25044_010", "B25044_011"],
-            # Mean household size
-            # Returns: average number of persons per household
+            "0or1inHousehold": [
+                "B25044_003",
+                "B25044_004",
+                "B25044_010",
+                "B25044_011",
+            ],
             "meanHouseholdSize": ["B25010_001"],
         },
         "fields_universe": {
-            # Occupied housing units
             "default": "B25044_001",
-            # Mean household size is already an average
             "meanHouseholdSize": "NO_DENSITY_OR_RATIO",
         },
     },
@@ -312,6 +288,14 @@ def format_categories_dict(
             return f"dec/{dec_suffix}"
         elif source == "dhc":
             return "dec/dhc"
+        elif source == "lodes7_rac":
+            return "lodes/LODES7/rac"
+        elif source == "lodes7_wac":
+            return "lodes/LODES7/wac"
+        elif source == "lodes8_rac":
+            return "lodes/LODES8/rac"
+        elif source == "lodes8_wac":
+            return "lodes/LODES8/wac"
         else:
             print(
                 f"Warning: Unrecognized source '{source}'. Returning source as is.",
@@ -434,6 +418,7 @@ def load_shapes(
         "tract": pygris.tracts,
         "place": pygris.places,
         "county": pygris.counties,
+        "state": pygris.states,
     }
     for k, v in list(geometry_funcs.items()):
         geometry_funcs[k + "s"] = v  # allow plural
@@ -503,7 +488,11 @@ def load_shapes(
             )
 
         # Prepare pygris arguments
-        load_kwargs = {"state": state, "year": year or 2024, "cache": cache}
+        if level == "state":
+            load_kwargs = {"year": year or 2024, "cache": cache}
+        else:
+            load_kwargs = {"state": state, "year": year or 2024, "cache": cache}
+
         if county_fips and level in ["block", "blockgroup", "tract"]:
             load_kwargs["county"] = county_fips
 
@@ -583,53 +572,31 @@ def load_shapes(
 
 
 def load_fields(
-    categories: Dict[str, Dict] = CENSUS_FIELDS_CATEGORIES,
-    api_key: str = census_api_key,
-    state: Union[str, us.states.State] = "MA",
+    categories: Dict[str, Dict] = None,
+    api_key: str = None,
+    filter: Dict[str, Union[str, List[str]]] = {},
     level: str = "blockgroup",
     compute_ratios: bool = True,
     add_place_names: bool = False,
-    geo_hierarchies=GEO_HIERARCHIES,
+    geo_hierarchies: Dict[str, List[str]] = None,
 ) -> pd.DataFrame:
     """
-    Pull tabular census data from Decennial Census or ACS and compute ratios.
-
-    Parameters
-    ----------
-    categories : dict
-        Categories dict formatted for census variables.
-    api_key : str
-        Census API key.
-    state : str or us.states.State
-        State to query.
-    level : str
-        Geography level.
-    compute_ratios : bool, default=True
-        Whether to compute ratio fields.
-    add_place_names : bool, default=False
-        Include place names in output.
-
-    Returns
-    -------
-    DataFrame
-        Tabular census data with optional ratio fields.
+    Pull tabular census data (Decennial, ACS, LODES) with filters like load_shapes.
     """
-    if isinstance(state, str):
-        state = us.states.lookup(state)
-    state_id = state.fips
+    if categories is None:
+        categories = copy.deepcopy(CENSUS_FIELDS_CATEGORIES)
+    if geo_hierarchies is None:
+        geo_hierarchies = GEO_HIERARCHIES
 
+    filter = format_filter(filter)
+
+    states = _to_list(filter.get("state", None))
+    if states is None and "place" in filter:
+        states = pygris.states().STUSPS.tolist()
+    state_objs = [us.states.lookup(s) for s in states]
+
+    # Prepare fields by source-year
     categories = format_categories_dict(categories, inplace=False)
-    # Filter categories based on geography level
-    if level == "block":
-        # Only decennial sources are supported at block level
-        categories = {
-            k: v for k, v in categories.items() if v["source"].startswith("dec")
-        }
-    else:
-        # All sources allowed for block group and above
-        categories = {k: v for k, v in categories.items()}
-
-    # Prepare field definitions
     fields_list = []
     for cat_name, cat_dict in categories.items():
         for field_name, field_codes in cat_dict["fields"].items():
@@ -657,43 +624,132 @@ def load_fields(
             field["sum_codes"] = [add_e(c) for c in _to_list(field["sum_codes"])]
             field["universe_code"] = add_e(field["universe_code"])
 
-    # Aggregate codes by source-year
     codes_by_source_year: Dict[tuple, set] = {}
     for field in fields_list:
         key = (field["source"], field["year"])
         codes_by_source_year.setdefault(key, set()).update(field["sum_codes"])
-        if field["universe_code"] and field["universe_code"] not in [
-            "DENSITY_ONLY",
-            "NO_DENSITY_OR_RATIO",
-        ]:
+        if field["universe_code"] not in ["DENSITY_ONLY", "NO_DENSITY_OR_RATIO"]:
             codes_by_source_year[key].add(field["universe_code"])
         if add_place_names and level.startswith("place"):
             codes_by_source_year[key].add("NAME")
 
-    for k, v in list(geo_hierarchies.items()):
-        geo_hierarchies[k + "s"] = v  # allow plural
-
     df_by_source_year: Dict[tuple, pd.DataFrame] = {}
+
     for (source, year), all_fields in codes_by_source_year.items():
         geo_hierarchy = geo_hierarchies[level]
         geo_for = geo_hierarchy[-1] + ":*"
         geo_in = [
-            f"state:{state_id}" if g == "state" else f"{g}:*"
+            f"state:{s.fips}" if g == "state" else f"{g}:*"
             for g in geo_hierarchy[:-1]
+            for s in state_objs
         ]
 
-        df_by_source_year[(source, year)] = pd.DataFrame(
-            get_census(
-                dataset=source,
-                year=year,
-                variables=list(all_fields),
-                params={"for": geo_for, "in": geo_in, "key": api_key},
-                return_geoid=True,
-                guess_dtypes=True,
-            )
-        )
+        if source.startswith("lodes/"):
+            parts = source[len("lodes/") :].split("/")  # ["LODES8", "rac"]
+            lodes_version = parts[0]  # first part after 'lodes/'
+            lodes_type = parts[-1]  # last part
+            if lodes_type not in ["od", "rac", "wac"]:
+                raise Exception(
+                    f"Lodes type {lodes_type} not valid. Valid values are ['od','rac','wac']."
+                )
 
-    # Process fields
+            if lodes_type == "od":
+                raise Exception(
+                    "Geometry aggregation (GEOID) not implemented for lodes type 'od'."
+                )
+
+            states = [s.abbr for s in state_objs]
+            dfs = []  # store each state's DataFrame
+            for s in states:
+                if level == "state":
+                    agg_level = "county"
+                elif level == "place":
+                    agg_level = "block"
+                elif level == "blockgroup":
+                    agg_level = "block group"
+                else:
+                    agg_level = level
+
+                df_state = get_lodes(
+                    version=lodes_version,
+                    state=s,
+                    year=year,
+                    lodes_type=lodes_type,
+                    agg_level=agg_level,
+                    cache=True,
+                )
+
+                if level == "place":
+                    places_gdf = load_shapes(
+                        filter=filter,
+                        level="place",
+                        year=year,
+                        remove_water=True,
+                        epsg=4326,
+                    )
+                    places_gdf = places_gdf[["GEOID", "geometry"]]
+
+                    geometry_col = None
+                    geocode_col = None
+                    if "h_lon" in df_state.columns:
+                        geometry_col = "h_geometry"
+                        geocode_col = "h_geocode"
+                        df_state["h_geometry"] = [
+                            shapely.Point(xy)
+                            for xy in zip(df_state["h_lon"], df_state["h_lat"])
+                        ]
+                    if "w_lon" in df_state.columns:
+                        geometry_col = "w_geometry"
+                        geocode_col = "w_geocode"
+                        df_state["w_geometry"] = [
+                            shapely.Point(xy)
+                            for xy in zip(df_state["w_lon"], df_state["w_lat"])
+                        ]
+
+                    df_state = df_state.drop(columns=[geocode_col])
+                    places_gdf = places_gdf.rename(columns={"GEOID": geocode_col})
+
+                    df_state = gpd.GeoDataFrame(
+                        df_state, geometry=geometry_col, crs=4326
+                    )
+                    df_state = gpd.sjoin(
+                        df_state, places_gdf, how="inner", predicate="within"
+                    )
+                    df_state = df_state.drop(columns=geometry_col)
+                    df_state = df_state.groupby(geocode_col).agg("sum").reset_index()
+                elif level == "state":
+                    if lodes_type == "rac":
+                        geocode_col = "h_geocode"
+                    else:
+                        geocode_col = "w_geocode"
+
+                    df_state[geocode_col] = df_state[geocode_col].str.slice(stop=2)
+                    df_state = df_state.groupby(geocode_col).agg("sum").reset_index()
+
+                dfs.append(df_state)
+
+            # Combine all states into one DataFrame
+            df = pd.concat(dfs, ignore_index=True)
+
+            if lodes_type == "rac":
+                df = df.rename(columns={"h_geocode": "GEOID"})
+            else:
+                df = df.rename(columns={"w_geocode": "GEOID"})
+
+            df_by_source_year[(source, year)] = df
+        else:
+            df_by_source_year[(source, year)] = pd.DataFrame(
+                get_census(
+                    dataset=source,
+                    year=year,
+                    variables=list(all_fields),
+                    params={"for": geo_for, "in": geo_in, "key": api_key},
+                    return_geoid=True,
+                    guess_dtypes=True,
+                )
+            )
+
+    # Process fields and compute ratios
     df_processed_by_source_year: Dict[tuple, pd.DataFrame] = {}
     final_df_fields: List[str] = []
     final_df_fields_set: set = set()
@@ -719,21 +775,20 @@ def load_fields(
 
         df_proc[field["name"]] = df_raw[field["sum_codes"]].sum(axis=1)
 
-        if (
-            compute_ratios
-            and field["universe_code"]
-            and field["universe_code"] not in ["DENSITY_ONLY", "NO_DENSITY_OR_RATIO"]
-        ):
-            ratio_entry_name = f"{field['name']}_ratio"
-            df_proc[ratio_entry_name] = (
+        if compute_ratios and field["universe_code"] not in [
+            "DENSITY_ONLY",
+            "NO_DENSITY_OR_RATIO",
+        ]:
+            df_proc[f"{field['name']}_ratio"] = (
                 df_proc[field["name"]] / df_raw[field["universe_code"]]
             )
-            add_fieldname(ratio_entry_name)
+            add_fieldname(f"{field['name']}_ratio")
 
         df_processed_by_source_year[(source, year)] = df_proc
 
-    # Merge data from all source-year combinations
+    # Merge all sources
     join_on = ["GEOID"] + (["NAME"] if "NAME" in final_df_fields_set else [])
+
     df_final: Optional[pd.DataFrame] = None
     for df_proc in df_processed_by_source_year.values():
         df_final = (
@@ -741,15 +796,6 @@ def load_fields(
             if df_final is None
             else df_final.merge(df_proc, on=join_on, how="outer")
         )
-
-    # Rename GEOID for blocks
-    if level == "block":
-        # Take the year from the first field (all fields should have same year for decennial blocks)
-        block_year = next(iter(df_processed_by_source_year.keys()))[1]
-        df_final = df_final.rename(columns={"GEOID": f"GEOID{str(block_year)[-2:]}"})
-        final_df_fields = [
-            f"GEOID{year}" if i == "GEOID" else i for i in final_df_fields
-        ]
 
     return df_final[final_df_fields]
 
@@ -794,8 +840,10 @@ def join_census_and_add_densities(
         ["NAME"] if "NAME" in df_census.columns and "NAME" in df_geo.columns else []
     )
 
+    df_geo[join_on] = df_geo[join_on].astype(int)
+    df_census[join_on] = df_census[join_on].astype(int)
     # Merge
-    df_geodata = df_geo.merge(df_census, on=join_on, how="outer")
+    df_geodata = df_geo.merge(df_census, on=join_on, how="inner")
 
     # Determine density fields if not provided
     if density_fields is None and categories is not None:
