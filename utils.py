@@ -487,5 +487,7 @@ def assign_access_value(
         lf = gpd.GeoDataFrame(
             lf, geometry=gpd.GeoSeries.from_wkt(lf[geometry_column]), crs=crs
         )
+        lf = lf.set_geometry(geometry_column)
+        lf = lf.set_crs(crs)
 
     return lf

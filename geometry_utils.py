@@ -131,6 +131,11 @@ def source_ids_to_dst_geometry(
             id_column = source_gdf.index.name
             source_gdf = source_gdf.reset_index()
 
+    if id_column not in source_gdf.columns:
+        raise Exception(
+            f"ID column {id_column} not found in source_gdf {source_gdf.columns}."
+        )
+
     # ---------------------------
     # CRS alignment
     # ---------------------------
@@ -156,15 +161,15 @@ def source_ids_to_dst_geometry(
     if buffer_source > 0:
         if source_gdf.crs and source_gdf.crs.is_geographic:
             source_gdf = source_gdf.to_crs(source_gdf.estimate_utm_crs())
-            dst_gdf = dst_gdf.to_crs(source_gdf.crs)
 
+        dst_gdf = dst_gdf.to_crs(source_gdf.crs)
         source_gdf.geometry = source_gdf.geometry.buffer(buffer_source, resolution=4)
 
     if buffer_dst > 0:
         if dst_gdf.crs and dst_gdf.crs.is_geographic:
             dst_gdf = dst_gdf.to_crs(dst_gdf.estimate_utm_crs())
-            source_gdf = source_gdf.to_crs(dst_gdf.crs)
 
+        source_gdf = source_gdf.to_crs(dst_gdf.crs)
         dst_gdf.geometry = dst_gdf.geometry.buffer(buffer_dst, resolution=4)
 
     # ---------------------------
@@ -230,8 +235,13 @@ def source_ids_to_dst_geometry(
     # ---------------------------
     # Aggregate source IDs per destination
     # ---------------------------
+    if id_column not in joined.columns:
+        _id_column = id_column + "_left"
+    else:
+        _id_column = id_column
+
     result = (
-        joined.groupby("index_right")[id_column]
+        joined.groupby("index_right")[_id_column]
         .apply(list)
         .reindex(dst_gdf.index, fill_value=[])
     )

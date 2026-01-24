@@ -46,9 +46,86 @@ CENSUS_FIELDS_CATEGORIES = {
         "fields": {
             "total": ["P1_001N"],
         },
-        "fields_universe": {
-            "default": "DENSITY_ONLY",
+        "fields_universe": {"default": "DENSITY_ONLY"},
+    },
+    # ============================================================
+    # GENDER (RESIDENCE)
+    # ============================================================
+    "gender": {
+        "source": "decennial_dhc",
+        "years": 2020,
+        "fields": {
+            "male": [
+                "P12_002",  # Male total (or sum of all male age bins)
+            ],
+            "female": [
+                "P12_026"  # Female total (or sum of all female age bins)
+            ],
+            # "other": [],  # Not available in 2020 DHC
         },
+        "fields_universe": {"default": "P1_001N"},
+    },
+    # ============================================================
+    # AGE (RESIDENCE)
+    # ============================================================
+    "age": {
+        "source": "decennial_dhc",
+        "years": 2020,
+        "fields": {
+            "Under18": [
+                "P12_003N",
+                "P12_004N",
+                "P12_005N",
+                "P12_006N",  # Male: <5, 5-9, 10-14, 15-17
+                "P12_027N",
+                "P12_028N",
+                "P12_029N",
+                "P12_030N",  # Female: <5, 5-9, 10-14, 15-17
+            ],
+            "18to64": [
+                "P12_007N",
+                "P12_008N",
+                "P12_009N",
+                "P12_010N",
+                "P12_011N",
+                "P12_012N",
+                "P12_013N",
+                "P12_014N",
+                "P12_015N",
+                "P12_016N",
+                "P12_017N",
+                "P12_018N",
+                "P12_019N",  # Male: 18 through 64
+                "P12_031N",
+                "P12_032N",
+                "P12_033N",
+                "P12_034N",
+                "P12_035N",
+                "P12_036N",
+                "P12_037N",
+                "P12_038N",
+                "P12_039N",
+                "P12_040N",
+                "P12_041N",
+                "P12_042N",
+                "P12_043N",  # Female: 18 through 64
+            ],
+            "Over65": [
+                "P12_020N",
+                "P12_021N",
+                "P12_022N",
+                "P12_023N",
+                "P12_024N",
+                "P12_025N",  # Male: 65+
+                "P12_044N",
+                "P12_045N",
+                "P12_046N",
+                "P12_047N",
+                "P12_048N",
+                "P12_049N",  # Female: 65+
+            ],
+        },
+        "fields_universe": {"default": "P12_001N"},
     },
     # ============================================================
     # RACE / ETHNICITY (RESIDENCE)
@@ -92,16 +169,12 @@ CENSUS_FIELDS_CATEGORIES = {
         "source": "acs5",
         "years": 2023,
         "fields": {
-            "median": ["B19013_001"],
-            "050PercentPoverty": ["C17002_002"],
-            "100PercentPoverty": ["C17002_002", "C17002_003"],
-            "150PercentPoverty": [
-                "C17002_002",
-                "C17002_003",
-                "C17002_004",
-                "C17002_005",
-            ],
-            "200PercentPoverty": [
+            "medianHousehold": ["B19013_001"],  # median household income
+            "meanCapita": ["B19301_001"],  # mean per capita income
+            "poverty050": ["C17002_002"],  # <50% of poverty line
+            "poverty100": ["C17002_002", "C17002_003"],  # <100%
+            "poverty150": ["C17002_002", "C17002_003", "C17002_004", "C17002_005"],
+            "poverty200": [
                 "C17002_002",
                 "C17002_003",
                 "C17002_004",
@@ -109,10 +182,20 @@ CENSUS_FIELDS_CATEGORIES = {
                 "C17002_006",
                 "C17002_007",
             ],
+            # Unemployment
+            "unemployedCount": [
+                "B23025_005"
+            ],  # unemployed persons 16+ (residence-based)
+            "laborForce": ["B23025_003"],  # total in labor force
+            "population16plus": ["B23025_001"],  # total population 16+
         },
         "fields_universe": {
-            "default": "C17002_001",
-            "median": "NO_DENSITY_OR_RATIO",
+            "default": "C17002_001",  # poverty universe
+            "medianHousehold": "NO_DENSITY_OR_RATIO",
+            "meanPerson": "NO_DENSITY_OR_RATIO",
+            "unemployed_count": "B23025_003",  # use labor force as universe for % unemployed
+            "labor_force": "NO_DENSITY_OR_RATIO",
+            "population16plus": "NO_DENSITY_OR_RATIO",
         },
     },
     # ============================================================
@@ -186,7 +269,10 @@ CENSUS_FIELDS_CATEGORIES = {
         "source": "acs5",
         "years": 2023,
         "fields": {
-            "householdTotal": ["B25044_001"],
+            "households": ["B25044_001"],
+            "householdOwners": ["B25003_002"],
+            "householdRenters": ["B25003_003"],
+            "total": ["B25046_001"],
             "0inHousehold": ["B25044_003", "B25044_010"],
             "0or1inHousehold": [
                 "B25044_003",
@@ -198,6 +284,7 @@ CENSUS_FIELDS_CATEGORIES = {
         },
         "fields_universe": {
             "default": "B25044_001",
+            "householdTotal": "NO_DENSITY_OR_RATIO",
             "meanHouseholdSize": "NO_DENSITY_OR_RATIO",
         },
     },
@@ -593,13 +680,20 @@ def load_fields(
     states = _to_list(filter.get("state", None))
     if states is None and "place" in filter:
         states = pygris.states().STUSPS.tolist()
+
     state_objs = [us.states.lookup(s) for s in states]
 
     # Prepare fields by source-year
     categories = format_categories_dict(categories, inplace=False)
     fields_list = []
     for cat_name, cat_dict in categories.items():
+        if cat_dict["source"].startswith("acs") and (level == "block"):
+            continue
+
         for field_name, field_codes in cat_dict["fields"].items():
+            if level == "block" and any(c.startswith("P12_") for c in field_codes):
+                continue
+
             for year in cat_dict["years"]:
                 fields_list.append(
                     {
@@ -677,6 +771,7 @@ def load_fields(
                     lodes_type=lodes_type,
                     agg_level=agg_level,
                     cache=True,
+                    return_lonlat=(level == "place"),
                 )
 
                 if level == "place":
@@ -779,6 +874,14 @@ def load_fields(
             "DENSITY_ONLY",
             "NO_DENSITY_OR_RATIO",
         ]:
+            # ---- check if universe column exists ----
+            if field["universe_code"] not in df_raw.columns:
+                print(
+                    f"WARNING: Universe column '{field['universe_code']}' missing "
+                    f"for field '{field['name']}' in source '{source}' year {year}"
+                )
+                continue  # skip ratio computation for this field
+
             df_proc[f"{field['name']}_ratio"] = (
                 df_proc[field["name"]] / df_raw[field["universe_code"]]
             )
@@ -831,7 +934,32 @@ def join_census_and_add_densities(
         Geospatial data joined with census data and densities.
     """
     # Automatically detect GEOID column in df_census
-    geoid_col = next((c for c in df_census.columns if "GEOID" in c.upper()), None)
+    geoid_col_census = next(
+        (
+            c
+            for c in df_census.columns
+            if "GEOID" in c.upper() and "GEOIDFQ" not in c.upper()
+        ),
+        None,
+    )
+    if geoid_col_census is None:
+        raise KeyError("No column containing 'GEOID' found in df_census.")
+
+    geoid_col_geos = next(
+        (
+            c
+            for c in df_geo.columns
+            if "GEOID" in c.upper() and "GEOIDFQ" not in c.upper()
+        ),
+        None,
+    )
+    if geoid_col_geos is None:
+        raise KeyError("No column containing 'GEOID' found in df_geo.")
+
+    if geoid_col_census != geoid_col_geos:
+        df_geo = df_geo.rename(columns={geoid_col_geos: geoid_col_census})
+
+    geoid_col = geoid_col_census
     if geoid_col is None:
         raise KeyError("No column containing 'GEOID' found in df_census.")
 
