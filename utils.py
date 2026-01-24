@@ -386,6 +386,7 @@ def assign_access_value(
     # Ensure LazyFrame
     if isinstance(lf, gpd.GeoDataFrame):
         do_geopandas = True
+        lf = lf.copy()
         geometry_column = lf.geometry.name
         crs = lf.crs
         # Suppress only UserWarnings temporarily
@@ -396,6 +397,7 @@ def assign_access_value(
 
     if isinstance(lf, pd.DataFrame):
         do_pandas = True
+        lf = lf.copy()
         lf = pl.from_pandas(lf)
 
     if isinstance(lf, pl.DataFrame):

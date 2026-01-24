@@ -56,10 +56,10 @@ CENSUS_FIELDS_CATEGORIES = {
         "years": 2020,
         "fields": {
             "male": [
-                "P12_002",  # Male total (or sum of all male age bins)
+                "P12_002N",  # Male total (or sum of all male age bins)
             ],
             "female": [
-                "P12_026"  # Female total (or sum of all female age bins)
+                "P12_026N"  # Female total (or sum of all female age bins)
             ],
             # "other": [],  # Not available in 2020 DHC
         },
@@ -691,8 +691,8 @@ def load_fields(
             continue
 
         for field_name, field_codes in cat_dict["fields"].items():
-            if level == "block" and any(c.startswith("P12_") for c in field_codes):
-                continue
+            # if level == "block" and any(c.startswith("P12_") for c in field_codes):
+            #    continue
 
             for year in cat_dict["years"]:
                 fields_list.append(
