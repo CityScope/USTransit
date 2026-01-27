@@ -1,14 +1,14 @@
 import copy
 import sys
+import inspect
 from typing import Union, List, Optional, Dict, Any
 
 import pandas as pd
 import geopandas as gpd
 import shapely
-from shapely.ops import unary_union
 
 import pygris
-from pygris.utils import erase_water
+import pygris.utils
 from pygris.data import get_census, get_lodes
 import us  # For state normalization
 
@@ -24,17 +24,106 @@ CENSUS_LATEST_YEARS: Dict[str, int] = {
     "lodes/LODES8/wac": 2023,  # LODES8 data available through 2023 (may be incomplete for recent years)
 }
 
+CENSUS_VALID_LEVELS: Dict[str, list] = {
+    "dec/dhc": [
+        "state",
+        "county",
+        "tract",
+        "block group",
+        "block",
+    ],  # Available for blocks
+    "acs/acs5": [
+        "state",
+        "county",
+        "tract",
+        "block group",
+        "block",
+    ],  # Only block groups and higher
+    "acs/acs1": [
+        "state",
+        "county",
+        "tract",
+        "block group",
+        "block",
+    ],  # Only places and higher
+    "lodes/LODES7/rac": [
+        "state",
+        "county",
+        "tract",
+        "block group",
+        "block",
+    ],  # LODES7 data available through 2021
+    "lodes/LODES7/wac": [
+        "state",
+        "county",
+        "tract",
+        "block group",
+        "block",
+    ],  # LODES7 data available through 2021
+    "lodes/LODES8/rac": [
+        "state",
+        "county",
+        "tract",
+        "block group",
+        "block",
+    ],  # LODES8 data available through 2023 (may be incomplete for recent years)
+    "lodes/LODES8/wac": [
+        "state",
+        "county",
+        "tract",
+        "block group",
+        "block",
+    ],  # LODES8 data available through 2023 (may be incomplete for recent years)
+}
+
 # Fetch census data
 GEO_HIERARCHIES = {
     "block": ["state", "county", "tract", "block"],
     "blockgroup": ["state", "county", "tract", "block group"],
     "tract": ["state", "county", "tract"],
-    "place": ["state", "place", "county"],
     "county": ["state", "county"],
     "state": ["state"],
 }
 
 census_api_key: str = api_keys.US_CENSUS
+
+# Prepare geography functions
+GEOMETRY_FUNCS = {
+    # Census geographies
+    "block": pygris.blocks,
+    "blockgroup": pygris.block_groups,
+    "block group": pygris.block_groups,
+    "block_group": pygris.block_groups,
+    "tract": pygris.tracts,
+    "place": pygris.places,
+    "county": pygris.counties,
+    "state": pygris.states,
+    "nation": pygris.nation,
+    # Statistical areas
+    "division": pygris.divisions,
+    "region": pygris.regions,
+    "core_based_statistical_area": pygris.core_based_statistical_areas,
+    "combined_statistical_area": pygris.combined_statistical_areas,
+    "metro_division": pygris.metro_divisions,
+    "new_england": pygris.new_england,
+    "puma": pygris.pumas,
+    "urban_area": pygris.urban_areas,
+    # Political / voting districts
+    "congressional_district": pygris.congressional_districts,
+    "state_legislative_district": pygris.state_legislative_districts,
+    "voting_district": pygris.voting_districts,
+    # School / educational
+    "school_district": pygris.school_districts,
+    # Tribal / native
+    "native_area": pygris.native_areas,
+    "alaska_native_regional_corporation": pygris.alaska_native_regional_corporations,
+    "tribal_block_group": pygris.tribal_block_groups,
+    "tribal_tract": pygris.tribal_tracts,
+    "tribal_subdivisions_national": pygris.tribal_subdivisions_national,
+    # Additional administrative
+    "county_subdivision": pygris.county_subdivisions,
+}
+
 
 CENSUS_FIELDS_CATEGORIES = {
     # ============================================================
@@ -45,8 +134,22 @@ CENSUS_FIELDS_CATEGORIES = {
         "years": 2020,
         "fields": {
             "total": ["P1_001N"],
+            "households": ["B25044_001"],
+            "householdOwners": ["B25003_002"],
+            "householdRenters": ["B25003_003"],
+            "meanHouseholdSize": ["B25010_001"],
         },
-        "fields_universe": {"default": "DENSITY_ONLY"},
+        "fields_universe": {
+            "default": "P1_001N",
+            "total": "DENSITY_ONLY",
+            "meanHouseholdSize": "NO_DENSITY_OR_RATIO",
+            "households": "DENSITY_ONLY",
+            "householdOwners": "B25044_001",
+            "householdRenters": "B25044_001",
+        },
+        "agg_weights": {
+            "meanHouseholdSize": "B25044_001",
+        },
     },
     # ============================================================
     # GENDER (RESIDENCE)
@@ -64,6 +167,7 @@ CENSUS_FIELDS_CATEGORIES = {
             # "other": [],  # Not available in 2020 DHC
         },
         "fields_universe": {"default": "P1_001N"},
+        "agg_weights": {},
     },
     # ============================================================
     # AGE (RESIDENCE)
@@ -126,6 +230,7 @@ CENSUS_FIELDS_CATEGORIES = {
             ],
         },
         "fields_universe": {"default": "P12_001N"},
+        "agg_weights": {},
     },
     # ============================================================
     # RACE / ETHNICITY (RESIDENCE)
@@ -161,6 +266,7 @@ CENSUS_FIELDS_CATEGORIES = {
         "fields_universe": {
             "default": "P3_001N",
         },
+        "agg_weights": {},
     },
     # ============================================================
     # INCOME / POVERTY (RESIDENCE)
@@ -187,15 +293,21 @@ CENSUS_FIELDS_CATEGORIES = {
                 "B23025_005"
             ],  # unemployed persons 16+ (residence-based)
             "laborForce": ["B23025_003"],  # total in labor force
-            "population16plus": ["B23025_001"],  # total population 16+
         },
         "fields_universe": {
-            "default": "C17002_001",  # poverty universe
+            "default": "B23025_001",  # population 16+
             "medianHousehold": "NO_DENSITY_OR_RATIO",
-            "meanPerson": "NO_DENSITY_OR_RATIO",
-            "unemployed_count": "B23025_003",  # use labor force as universe for % unemployed
-            "labor_force": "NO_DENSITY_OR_RATIO",
-            "population16plus": "NO_DENSITY_OR_RATIO",
+            "meanCapita": "NO_DENSITY_OR_RATIO",
+            "poverty050": "C17002_001",  # poverty universe
+            "poverty100": "C17002_001",  # poverty universe
+            "poverty150": "C17002_001",  # poverty universe
+            "poverty200": "C17002_001",  # poverty universe
+            "unemployedCount": "B23025_003",  # use labor force as universe for % unemployed
+            "labor_force": "B23025_001",  # use population 16+ as universe for % working
+        },
+        "agg_weights": {
+            "medianHousehold": "B25044_001",  # households
+            "meanCapita": "P1_001N",  # population total
         },
     },
     # ============================================================
@@ -214,7 +326,7 @@ CENSUS_FIELDS_CATEGORIES = {
             "walk": ["B08301_019"],
             "bike": ["B08301_018"],
             "walkBike": ["B08301_018", "B08301_019"],
-            "otherModes": ["B08301_016", "B08301_017", "B08301_020"],
+            "otherModes": ["B08301_015", "B08301_016", "B08301_017", "B08301_020"],
             "meanCommuteTime": ["B08303_001"],
             "meanTransitCommuteTime": ["B08136_001"],
         },
@@ -222,6 +334,10 @@ CENSUS_FIELDS_CATEGORIES = {
             "default": "B08301_001",
             "meanCommuteTime": "NO_DENSITY_OR_RATIO",
             "meanTransitCommuteTime": "NO_DENSITY_OR_RATIO",
+        },
+        "agg_weights": {
+            "meanCommuteTime": "B08301_001",
+            "meanTransitCommuteTime": "B08301_001",
         },
     },
     # ============================================================
@@ -242,6 +358,7 @@ CENSUS_FIELDS_CATEGORIES = {
         "fields_universe": {
             "default": "C000",
         },
+        "agg_weights": {},
     },
     # ============================================================
     # JOBS BY WORKPLACE (LODES WAC)
@@ -261,6 +378,7 @@ CENSUS_FIELDS_CATEGORIES = {
         "fields_universe": {
             "default": "C000",
         },
+        "agg_weights": {},
     },
     # ============================================================
     # VEHICLE AVAILABILITY (RESIDENCE)
@@ -269,9 +387,6 @@ CENSUS_FIELDS_CATEGORIES = {
         "source": "acs5",
         "years": 2023,
         "fields": {
-            "households": ["B25044_001"],
-            "householdOwners": ["B25003_002"],
-            "householdRenters": ["B25003_003"],
             "total": ["B25046_001"],
             "0inHousehold": ["B25044_003", "B25044_010"],
             "0or1inHousehold": [
@@ -280,13 +395,11 @@ CENSUS_FIELDS_CATEGORIES = {
                 "B25044_010",
                 "B25044_011",
             ],
-            "meanHouseholdSize": ["B25010_001"],
         },
         "fields_universe": {
             "default": "B25044_001",
-            "householdTotal": "NO_DENSITY_OR_RATIO",
-            "meanHouseholdSize": "NO_DENSITY_OR_RATIO",
         },
+        "agg_weights": {},
     },
 }
 
@@ -312,9 +425,7 @@ def _to_list(x: Any) -> List:
     return x if isinstance(x, list) else [x]
 
 
-def format_filter(
-    filter: Dict[str, Union[str, List[str]]], inplace: bool = False
-) -> Dict[str, List[str]]:
+def format_filter(filter: Dict[str, Union[str, List[str]]]) -> Dict[str, List[str]]:
     """
     Normalize filter values for consistent matching.
 
@@ -325,15 +436,13 @@ def format_filter(
     ----------
     filter : dict
         Filter dictionary with keys like 'state', 'county', 'place'.
-    inplace : bool, default=False
-        If True, modifies the input dictionary in place. Otherwise returns a new normalized dictionary.
 
     Returns
     -------
     dict
         Normalized filter dictionary with lists of strings.
     """
-    target = filter if inplace else {}
+    target = {}
 
     for key, val in filter.items():
         vals = [val] if isinstance(val, str) else val
@@ -346,25 +455,21 @@ def format_filter(
 
 
 def format_categories_dict(
-    categories: Dict[str, Dict] = CENSUS_FIELDS_CATEGORIES, inplace: bool = False
+    categories: Dict[str, Dict] = CENSUS_FIELDS_CATEGORIES,
 ) -> Dict[str, Dict]:
     """
-    Format a categories dictionary for census data requests.
+    Format a categories dictionary for census data requests, preserving agg_weights.
 
     Parameters
     ----------
     categories : dict
         Dictionary of census categories.
-    inplace : bool, default=False
-        If True, modifies the original dictionary; otherwise returns a formatted copy.
-
     Returns
     -------
     dict
-        Formatted categories dictionary with standardized sources, years, and field names.
+        Formatted categories dictionary with standardized sources, years, field names, and agg_weights.
     """
-    if not inplace:
-        categories = copy.deepcopy(categories)
+    categories = copy.deepcopy(categories)
 
     def source_to_api_dir(source: str) -> str:
         """Convert source name to API-compatible string."""
@@ -424,10 +529,12 @@ def format_categories_dict(
             else f"{cat_name}_{field_name}"
         )
 
-    # Reformat fields
+    # Reformat fields and agg_weights
     for cat_name, cat_dict in categories.items():
         fields_formatted: Dict[str, Any] = {}
         fields_universe_formatted: Dict[str, Any] = {}
+        agg_weights_formatted: Dict[str, Any] = {}
+
         if "default" in cat_dict.get("fields_universe", {}):
             fields_universe_formatted["default"] = cat_dict["fields_universe"][
                 "default"
@@ -441,11 +548,27 @@ def format_categories_dict(
                     fields_universe_formatted[new_field_name] = cat_dict[
                         "fields_universe"
                     ][field_name]
+                if field_name in cat_dict.get("agg_weights", {}):
+                    agg_weights_formatted[new_field_name] = cat_dict["agg_weights"][
+                        field_name
+                    ]
 
         cat_dict["fields"] = fields_formatted
         cat_dict["fields_universe"] = fields_universe_formatted
+        cat_dict["agg_weights"] = agg_weights_formatted
 
     return categories
+
+
+def get_agg_weights(categories: Dict[str, Dict] = CENSUS_FIELDS_CATEGORIES):
+    categories = format_categories_dict(categories)
+    result = {}
+    for cat in categories.keys():
+        for f in categories[cat]["agg_wiegths"].keys():
+            for v in categories[cat]["fields"][f]:
+                result[v] = categories[cat]["agg_wiegths"][f]
+
+    return result
 
 
 # ----------------------------
@@ -454,203 +577,66 @@ def format_categories_dict(
 
 
 def load_shapes(
-    filter: Dict[str, Union[str, List[str]]] = {},
-    aoi: Optional[Union[gpd.GeoDataFrame, gpd.GeoSeries]] = None,
     level: str = "block",
-    year: Optional[int] = None,
-    remove_water: bool = True,
-    epsg: int = 3857,
+    state=None,
+    county=None,
+    year=2024,
+    erase_water: bool = False,
+    crs=4326,
     cache: bool = True,
-) -> gpd.GeoDataFrame:
-    """
-    Load US Census shapes at various geographic levels, filtered by state, county, place, or AOI.
-    Automatically uses fast filters where available and infers counties from place geometry
-    for block, blockgroup, and tract levels to ensure speed.
+    cb: bool = False,
+    aoi=None,
+):
+    # Allow plural names
+    for k, v in list(GEOMETRY_FUNCS.items()):
+        GEOMETRY_FUNCS[k + "s"] = v
 
-    Parameters
-    ----------
-    filter : dict, optional
-        Keys can include:
-        - 'state': str or list of state abbreviations
-        - 'county': str or list of county names
-        - 'place': str or list of place names
-        Example: {'state':'MA', 'county':['Suffolk'], 'place':'Boston'}
-        If 'state' is omitted, the function will search all states.
-    aoi : GeoDataFrame or GeoSeries, optional
-        Area of interest. If provided, shapes will be clipped to this AOI.
-    level : str
-        Geography level: 'block', 'blockgroup', 'tract', 'place', 'county'
-    year : int, optional
-        Year of the TIGER/ACS data.
-    remove_water : bool, default True
-        Remove water areas for block/blockgroup/tract levels.
-    epsg : int, default 3857
-        Output CRS.
-    cache : bool, default True
-        Whether to cache downloaded TIGER files.
+    func = GEOMETRY_FUNCS[level]
+    if isinstance(state, str):
+        state = [state]
+    elif state is None:
+        state = [None]
 
-    Returns
-    -------
-    GeoDataFrame
-        Filtered US Census geometries.
-    """
-    filter = format_filter(filter)
+    if isinstance(county, str):
+        county = [county]
+    elif county is None:
+        county = [None]
 
-    # Prepare geography functions
-    geometry_funcs = {
-        "block": pygris.blocks,
-        "blockgroup": pygris.block_groups,
-        "block group": pygris.block_groups,
-        "block_group": pygris.block_groups,
-        "tract": pygris.tracts,
-        "place": pygris.places,
-        "county": pygris.counties,
-        "state": pygris.states,
-    }
-    for k, v in list(geometry_funcs.items()):
-        geometry_funcs[k + "s"] = v  # allow plural
+    df = []
+    for s in state:
+        for c in county:
+            # Build kwargs only with parameters that the function accepts
+            sig = inspect.signature(func)
+            func_args = {}
+            if "state" in sig.parameters and s is not None:
+                func_args["state"] = s
+            if "county" in sig.parameters and c is not None:
+                func_args["county"] = c
+            if "year" in sig.parameters:
+                func_args["year"] = year
+            if "cache" in sig.parameters:
+                func_args["cache"] = cache
+            if "cb" in sig.parameters:
+                func_args["cb"] = cb
 
-    # Determine states
-    states = _to_list(filter.get("state", None))
-    if states is None and "place" in filter:
-        states = pygris.states(year=year).STUSPS.tolist()
+            # Call the Pygris function
+            shapes = func(**func_args)
 
-    dfs = []
+            # Reproject if needed
+            if crs:
+                shapes = shapes.to_crs(crs)
 
-    for state in states:
-        subset_geom = None
-        county_fips = None
+            if erase_water:
+                shapes = pygris.utils.erase_water(shapes, year=year, cache=cache)
 
-        # AOI geometry
-        if aoi is not None:
-            aoi_proj = aoi.to_crs(epsg)
-            subset_geom = unary_union(aoi_proj.geometry)
+            df.append(shapes.to_crs(4326))
 
-        # Place filter
-        if "place" in filter:
-            places_list = _to_list(filter["place"])
-            places_df = pygris.places(state=state, year=year or 2024, cache=cache)
-            selected_places = places_df[
-                places_df["NAME"].str.lower().isin([p.lower() for p in places_list])
-            ]
-            if selected_places.empty:
-                continue  # Place not in this state
-            place_geom = unary_union(selected_places.geometry)
-            subset_geom = (
-                place_geom
-                if subset_geom is None
-                else unary_union([subset_geom, place_geom])
-            )
+    df = pd.concat(df).to_crs(4326)
+    if aoi is not None:
+        aoi = aoi.to_crs(4326).union_all()
+        df = df[df.intersects(aoi)]
 
-            # Infer counties intersecting place (for fast download)
-            if level in ["block", "blockgroup", "tract"]:
-                counties_df = pygris.counties(
-                    state=state, year=year or 2024, cache=cache
-                )
-                intersecting_counties = counties_df[counties_df.intersects(place_geom)]
-                if not intersecting_counties.empty:
-                    county_fips = intersecting_counties["COUNTYFP"].tolist()
-
-        # County filter
-        if "county" in filter:
-            counties_list = _to_list(filter["county"])
-            counties_df = pygris.counties(state=state, year=year or 2024, cache=cache)
-            selected_counties = counties_df[
-                counties_df["NAME"].str.lower().isin([c.lower() for c in counties_list])
-            ]
-            if selected_counties.empty:
-                continue  # No matching counties in this state
-            county_geom = unary_union(selected_counties.geometry)
-            subset_geom = (
-                county_geom
-                if subset_geom is None
-                else unary_union([subset_geom, county_geom])
-            )
-            county_fips = (
-                selected_counties["COUNTYFP"].tolist()
-                if county_fips is None
-                else list(
-                    set(county_fips) & set(selected_counties["COUNTYFP"].tolist())
-                )
-            )
-
-        # Prepare pygris arguments
-        if level == "state":
-            load_kwargs = {"year": year or 2024, "cache": cache}
-        else:
-            load_kwargs = {"state": state, "year": year or 2024, "cache": cache}
-
-        if county_fips and level in ["block", "blockgroup", "tract"]:
-            load_kwargs["county"] = county_fips
-
-        # subset_by only if no county fast filter
-        if subset_geom is not None and not (
-            county_fips and level in ["block", "blockgroup", "tract"]
-        ):
-            load_kwargs["subset_by"] = gpd.GeoSeries([subset_geom], crs=epsg)
-
-        # Load shapes
-        shapes = geometry_funcs[level](**load_kwargs)
-
-        # Remove water if needed
-        if (
-            remove_water
-            and level in ["block", "blockgroup", "tract"]
-            and len(shapes) > 0
-        ):
-            required_fips_cols = ["STATEFP", "COUNTYFP"]
-
-            # Ensure FIPS columns exist (spatial join with counties if missing)
-            missing_cols = [
-                col for col in required_fips_cols if col not in shapes.columns
-            ]
-            if missing_cols:
-                counties_df = pygris.counties(
-                    state=state, year=year or 2024, cache=cache
-                )
-                shapes = gpd.sjoin(
-                    shapes,
-                    counties_df[["geometry", "STATEFP", "COUNTYFP"]],
-                    how="left",
-                    predicate="intersects",
-                )
-                # Drop duplicate geometry column from join
-                shapes = shapes.drop(
-                    columns=[col for col in shapes.columns if col.endswith("_right")],
-                    errors="ignore",
-                )
-
-            # Only call erase_water if shapes intersect at least one county
-            counties_df = pygris.counties(state=state, year=year or 2024, cache=cache)
-
-            # Reproject counties to match shapes CRS
-            if counties_df.crs != shapes.crs:
-                counties_df = counties_df.to_crs(shapes.crs)
-
-            intersecting_counties = counties_df[
-                counties_df.intersects(shapes.union_all())
-            ]
-            if not intersecting_counties.empty and all(
-                col in shapes.columns for col in required_fips_cols
-            ):
-                target_year = 2024 if (year is None or year >= 2025) else year
-                shapes = erase_water(shapes, year=target_year)
-            else:
-                print(
-                    f"Warning: Shapes do not intersect any counties. Skipping erase_water for {level}.",
-                    file=sys.stderr,
-                )
-
-        # Reproject
-        if epsg:
-            shapes = shapes.to_crs(epsg=epsg)
-
-        dfs.append(shapes)
-
-    if not dfs:
-        return gpd.GeoDataFrame(columns=[], crs=f"EPSG:{epsg}")
-
-    return gpd.GeoDataFrame(pd.concat(dfs, ignore_index=True), crs=f"EPSG:{epsg}")
+    return df
 
 
 # ----------------------------
@@ -684,7 +670,7 @@ def load_fields(
     state_objs = [us.states.lookup(s) for s in states]
 
     # Prepare fields by source-year
-    categories = format_categories_dict(categories, inplace=False)
+    categories = format_categories_dict(categories)
     fields_list = []
     for cat_name, cat_dict in categories.items():
         if cat_dict["source"].startswith("acs") and (level == "block"):
@@ -730,14 +716,6 @@ def load_fields(
     df_by_source_year: Dict[tuple, pd.DataFrame] = {}
 
     for (source, year), all_fields in codes_by_source_year.items():
-        geo_hierarchy = geo_hierarchies[level]
-        geo_for = geo_hierarchy[-1] + ":*"
-        geo_in = [
-            f"state:{s.fips}" if g == "state" else f"{g}:*"
-            for g in geo_hierarchy[:-1]
-            for s in state_objs
-        ]
-
         if source.startswith("lodes/"):
             parts = source[len("lodes/") :].split("/")  # ["LODES8", "rac"]
             lodes_version = parts[0]  # first part after 'lodes/'
@@ -751,6 +729,16 @@ def load_fields(
                 raise Exception(
                     "Geometry aggregation (GEOID) not implemented for lodes type 'od'."
                 )
+
+            if level == "place":
+                places_gdf = load_shapes(
+                    filter=filter,
+                    level="place",
+                    year=year,
+                    remove_water=True,
+                    epsg=4326,
+                )
+                places_gdf = places_gdf[["GEOID", "geometry"]]
 
             states = [s.abbr for s in state_objs]
             dfs = []  # store each state's DataFrame
@@ -775,15 +763,6 @@ def load_fields(
                 )
 
                 if level == "place":
-                    places_gdf = load_shapes(
-                        filter=filter,
-                        level="place",
-                        year=year,
-                        remove_water=True,
-                        epsg=4326,
-                    )
-                    places_gdf = places_gdf[["GEOID", "geometry"]]
-
                     geometry_col = None
                     geocode_col = None
                     if "h_lon" in df_state.columns:
@@ -833,7 +812,20 @@ def load_fields(
 
             df_by_source_year[(source, year)] = df
         else:
-            df_by_source_year[(source, year)] = pd.DataFrame(
+            if level == "place":
+                agg_level = "blockgroup"
+            else:
+                agg_level = level
+
+            geo_hierarchy = geo_hierarchies[agg_level]
+            geo_for = geo_hierarchy[-1] + ":*"
+            geo_in = [
+                f"state:{s.fips}" if g == "state" else f"{g}:*"
+                for g in geo_hierarchy[:-1]
+                for s in state_objs
+            ]
+
+            df = pd.DataFrame(
                 get_census(
                     dataset=source,
                     year=year,
@@ -843,6 +835,39 @@ def load_fields(
                     guess_dtypes=True,
                 )
             )
+
+            if level == "place":
+                places_gdf = load_shapes(
+                    filter=filter,
+                    level="place",
+                    year=year,
+                    remove_water=True,
+                    epsg=4326,
+                )
+                places_gdf = places_gdf[["GEOID", "geometry"]]
+                # Convert INTPTLAT and INTPTLON to float
+                df["INTPTLAT"] = df["INTPTLAT"].astype(float)
+                df["INTPTLON"] = df["INTPTLON"].astype(float)
+
+                df["block_geometry"] = [
+                    shapely.Point(xy) for xy in zip(df["INTPTLON"], df["INTPTLAT"])
+                ]
+                df = df.drop(columns=["GEOID"])
+
+                df = gpd.GeoDataFrame(df, geometry="block_geometry", crs=4326)
+                df = gpd.sjoin(df, places_gdf, how="inner", predicate="within")
+                df = df.drop(columns="block_geometry")
+                agg_weights = get_agg_weights(categories)
+                for col in df.columns:
+                    if col in agg_weights.keys():
+                        df[col] = df[col] * df[agg_weights[col]]
+
+                df = df.groupby("GEOID").agg("sum").reset_index()
+                for col in df.columns:
+                    if col in agg_weights.keys():
+                        df[col] = df[col] / df[agg_weights[col]]
+
+            df_by_source_year[(source, year)] = df
 
     # Process fields and compute ratios
     df_processed_by_source_year: Dict[tuple, pd.DataFrame] = {}
@@ -976,7 +1001,7 @@ def join_census_and_add_densities(
     # Determine density fields if not provided
     if density_fields is None and categories is not None:
         density_fields = []
-        categories = format_categories_dict(categories, inplace=False)
+        categories = format_categories_dict(categories)
         for cat_name, cat_dict in categories.items():
             for field_name in cat_dict["fields"].keys():
                 universe_code = cat_dict["fields_universe"].get(
